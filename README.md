@@ -80,6 +80,11 @@ withX402(wallet, {
 `maxPaymentUsd` is a hard guard: a challenge above the limit throws rather than
 paying, so a misconfigured or hostile server can never silently overcharge you.
 
+The price is computed from the atomic amount with USDC's fixed 6 decimals, and only for
+the USDC contracts this package pins per network (Base, Base Sepolia, Arbitrum, Ethereum,
+Optimism). A challenge's own `asset` and `extra.decimals` are never trusted, so a server
+cannot shrink the apparent price or swap in another token to get past the cap.
+
 ## Compatibility alias
 
 For parity with the upstream `x402-fetch` package, `wrapFetchWithPayment` is
