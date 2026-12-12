@@ -30,7 +30,7 @@
 		"prepublishOnly": "npm run build && npm test"
 	},
 	"devDependencies": {
-		"vite": "^7.3.7"
+		"vite": "^8.4.2"
 	},
 	"keywords": [
 		"x402",
