@@ -1,6 +1,6 @@
 # @three-ws/x402-fetch
 
-> Drop-in fetch wrapper that automatically pays x402 payment challenges with USDC on Base
+> A guarded wallet layer over the official x402 v2 fetch client: pays USDC challenges within a per-call cap and a budget enforced before signing, with a payee allowlist, a receipt log, and verification of post-quantum (ML-DSA-65) signed receipts.
 
 @three-ws/x402-fetch is a JavaScript library from three.ws. Install: `npm install @three-ws/x402-fetch`.
 

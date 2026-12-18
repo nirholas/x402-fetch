@@ -5,138 +5,140 @@
 <!-- /three.ws:badges -->
 
 
-A drop-in `fetch` that silently answers [x402](https://x402.org) payment
-challenges. Wrap a wallet once, then call any paid [three.ws](https://three.ws)
-(or CDP-x402 / agentic.market) endpoint as if it were free.
+A guarded wallet for [x402](https://x402.org) v2: a `fetch` that pays `402 Payment
+Required` challenges with USDC, but only within limits you set, and keeps a
+receipt for every payment it signs.
 
 ```bash
 npm install @three-ws/x402-fetch
 ```
 
-- **Zero production dependencies.** The secp256k1 / keccak256 / EIP-712 signing
-  stack is inlined — no `viem`, `ethers`, or `@wagmi/core` pulled into your bundle.
-- **Works in the browser and Node.** MetaMask / EIP-1193 providers, the three.ws
-  agent SDK wallet, or a raw private key all work.
-- **Safe by default.** A `maxPaymentUsd` guard refuses to auto-pay more than you
-  authorize. Descriptive errors instead of silent failures.
-- **USDC on Base.** Signs EIP-3009 `transferWithAuthorization` — the same payload
-  MetaMask's `eth_signTypedData_v4` produces, byte-for-byte.
+## What it is, and what it adds
+
+The payment itself is made by the **official** x402 client: `@x402/fetch`'s
+`wrapFetchWithPayment`, `@x402/core`'s `x402Client` and `@x402/evm`'s `exact`
+scheme (EIP-3009 `transferWithAuthorization`, `PAYMENT-SIGNATURE` header,
+random 32-byte nonce, EIP-712 domain read from the challenge). If you only need
+that, use `@x402/fetch` directly. This package adds the controls an agent or app
+needs before letting code spend:
+
+| | `@x402/fetch` | `@three-ws/x402-fetch` |
+|---|---|---|
+| Per-payment cap | yes (`$1` default) | yes (`maxPaymentUsd`, default `$0.10`) |
+| Cumulative budget (per process or rolling window) | no | yes (default `$1`), reserved atomically before signing |
+| Assets | SDK default-asset table | native USDC only, at pinned addresses, and the challenge's EIP-712 `name`/`version` must match the token's real domain |
+| Payee allowlist | no | `allowedPayees` |
+| Veto hook before signing | no | `onPayment` (return `false`) |
+| Long-lived authorizations | allowed | `maxTimeoutSeconds` above 300 refused |
+| `settlement_pending` | returns the 402 | throws `X402SettlementPendingError` with the tx hash; never signs again |
+| Receipt log | no | every signed payment, with the settlement result |
+| Signed receipts (offer-receipt) | no | verifies ML-DSA-65 and ML-DSA-65 + Ed25519 JWS receipts (post-quantum), by pinned key or did:web |
+| Wallet forms | viem signer | private key, EIP-1193 provider (`window.ethereum`), viem account or WalletClient |
 
 ## Quick start
 
 ```js
 import { withX402 } from '@three-ws/x402-fetch';
 
-// Browser: pass the injected wallet provider.
-const pay = withX402(window.ethereum, { maxPaymentUsd: 0.1 });
-
-const res = await pay('https://three.ws/api/mcp', {
-	method: 'POST',
-	headers: { 'content-type': 'application/json' },
-	body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+const pay = withX402(process.env.BUYER_KEY, {   // or window.ethereum, or a viem account
+  maxPaymentUsd: 0.05,                           // per call
+  budget: { maxUsd: 2, periodMs: 86_400_000 },   // per rolling day
+  networks: ['eip155:8453'],                     // Base only
 });
 
-const data = await res.json(); // paid + unlocked, transparently
+const res = await pay('https://api.example.com/report');
+console.log(await res.json(), pay.receipts.at(-1));
 ```
 
-On a `402 Payment Required`, the wrapper parses the challenge, selects the USDC-on-Base
-requirement, signs the authorization, and retries with the `X-PAYMENT` header — all
-before your `await` resolves. Non-402 responses pass through untouched.
-
-## Wallet forms
-
-**Browser (MetaMask / any EIP-1193 provider):**
-
-```js
-withX402(window.ethereum);
-```
-
-**Node.js (private key):**
-
-```js
-import { withX402 } from '@three-ws/x402-fetch';
-import { privateKeyToWallet } from '@three-ws/x402-fetch/wallet';
-
-const pay = withX402(privateKeyToWallet(process.env.WALLET_PRIVATE_KEY));
-```
-
-**Pre-built signer (three.ws agent SDK / viem account):**
-
-```js
-withX402({ address, signTypedData });
-```
+Checks run in this order before anything is signed: network allowed and USDC
+pinned for it, EIP-712 domain matches, amount and timeout sane, payee allowed,
+`maxPaymentUsd`, `onPayment`, budget reservation. A refusal throws `X402Error`
+and the wallet is never asked to sign.
 
 ## Options
 
-```js
-withX402(wallet, {
-	maxPaymentUsd: 1.0, // refuse to auto-pay more than this per request (default 0.10)
-	onPayment: ({ amount, to, requestUrl }) => console.log(`paying $${amount} to ${to}`),
-	timeout: 30000, // ms to wait for payment authorization (default 15000)
-	network: 'eip155:8453', // prefer a specific CAIP-2 network from accepts[]
-});
-```
-
-`maxPaymentUsd` is a hard guard: a challenge above the limit throws rather than
-paying, so a misconfigured or hostile server can never silently overcharge you.
-
-The price is computed from the atomic amount with USDC's fixed 6 decimals, and only for
-the USDC contracts this package pins per network (Base, Base Sepolia, Arbitrum, Ethereum,
-Optimism). A challenge's own `asset` and `extra.decimals` are never trusted, so a server
-cannot shrink the apparent price or swap in another token to get past the cap.
-
-## When is a payment charged?
-
-The wrapper only signs an EIP-3009 authorization. The seller decides whether to
-settle it on-chain. The x402 reference middleware verifies the authorization, runs
-the paid handler, and settles only when that handler answers below 400, so a
-compliant seller does not charge you for its own 5xx. An authorization that is
-never settled expires on its own at `validBefore` (the challenge's
-`maxTimeoutSeconds`, 600 seconds when the challenge omits it).
-
-What a seller sends inside a successful response (a CAPTCHA page, a refusal, a
-wrong answer) is not something a generic `fetch` wrapper can judge. Bound that risk
-with `maxPaymentUsd` and `onPayment`, and check whether a given call was actually
-charged with `getPaymentReceipt`:
-
-```js
-import { withX402, getPaymentReceipt } from '@three-ws/x402-fetch';
-
-const res = await pay(url);
-const receipt = getPaymentReceipt(res); // decoded PAYMENT-RESPONSE / X-PAYMENT-RESPONSE
-if (!res.ok && receipt?.success) {
-	console.warn(`charged for a ${res.status}: tx ${receipt.transaction} on ${receipt.network}`);
-}
-```
-
-`getPaymentReceipt` returns null when the seller attached no settlement receipt.
-
-The paid retry resends the original request body. `Request` objects and streamed
-bodies are copied before the first send, so a paid `POST` delivers the same bytes
-both times.
-
-## Compatibility alias
-
-For parity with the upstream `x402-fetch` package, `wrapFetchWithPayment` is
-exported with the fetch-first signature:
-
-```js
-import { wrapFetchWithPayment } from '@three-ws/x402-fetch';
-const pay = wrapFetchWithPayment(fetch, wallet);
-```
+| Option | Default | |
+|---|---|---|
+| `maxPaymentUsd` | `0.10` | Refuse a single payment above this. |
+| `budget` | `{ maxUsd: 1 }` | Cumulative cap for this wrapper. `periodMs` makes it a rolling window. Pass a shared `createBudget()` to share one budget between wrappers. Every **signed** payment counts, even if the seller then fails to settle, so a seller cannot reset your budget by answering 402. |
+| `networks` | all of `PINNED_USDC` | Base, Arbitrum, Ethereum, Optimism mainnets and Base Sepolia. |
+| `network` | `eip155:8453` | Preferred network when several are offered. |
+| `allowedPayees` | any | Only pay these `payTo` addresses. |
+| `maxTimeoutSeconds` | `300` | Refuse challenges that want a longer-lived authorization. |
+| `onPayment(info)` | — | `{ amount, atomic, asset, network, to, requestUrl }` before signing; return `false` to refuse. |
+| `timeout` | `15000` | ms to wait for the wallet to sign. |
+| `receipts` | — | `{ trustedKeys: { [kid]: { publicKey, edPublicKey? } }, resolveKey, didWeb, maxAgeSeconds, require }`. |
+| `receiptStore` | in memory | `{ append(entry) }`, e.g. to write JSON lines. Read the default with `pay.receipts`. |
 
 ## Errors
 
-| Message | Meaning |
-| --- | --- |
-| `no supported network/asset was found in accepts[]` | The server only offered networks/assets this wrapper can't sign (it signs USDC on Base / EVM EIP-3009). |
-| `payment of $X exceeds maxPaymentUsd limit` | The challenge asked for more than your authorized ceiling. |
-| `user rejected payment` | The wallet user cancelled the signature. |
-| `payment submitted but server still returned 402` | The retry was still gated — usually an amount/recipient mismatch. |
+All refusals and failures are `X402Error` with a stable `code`:
+
+| `code` | Meaning | Money moved? |
+|---|---|---|
+| `no_acceptable_requirement` | Nothing offered passes your policy (asset, network, domain, payee, timeout). | No |
+| `payment_refused` | Cap, budget or `onPayment` refused; or the wallet declined. | No |
+| `payment_rejected` | You signed, the seller answered 402 again. `err.settlement` has its `PAYMENT-RESPONSE`. | Usually not; check `err.settlement` |
+| `settlement_pending` (`X402SettlementPendingError`) | The seller broadcast but has not confirmed. `err.transaction` is the hash. **Do not pay again**; watch the transaction. | Probably |
+| `receipt_unverified` | With `receipts.require`: you paid, but the seller's signed receipt is missing or does not verify. `err.response` holds the paid response. | Yes |
+
+## Signed receipts (post-quantum)
+
+Sellers using [`@three-ws/x402-server`](https://github.com/nirholas/x402-server)
+can sign every receipt with ML-DSA-65 (FIPS 204), optionally hybrid with
+Ed25519, using the x402 `offer-receipt` extension. This client checks the
+signature, that the key is one you trust for that `kid` (or, with `didWeb: true`,
+that it is published at `https://<resource host>/.well-known/did.json`), and
+that the receipt names the URL host you called, the network you paid on, your
+address, and a recent `issuedAt`. The result is in `pay.receipts[i].receipt` and
+`getPaymentReceipt(res).offerReceipt`.
+
+A verified receipt is evidence the seller acknowledged your payment, and it
+stays unforgeable if secp256k1 and Ed25519 are broken. **Your payment itself is
+not post-quantum**: USDC authorizations are secp256k1 ECDSA signatures.
+
+## Wallet forms
+
+```js
+withX402('0x…private key');                  // Node; viem signs
+withX402(window.ethereum);                    // browser; eth_signTypedData_v4
+withX402(privateKeyToAccount(key));           // viem LocalAccount
+withX402(walletClient);                       // viem WalletClient with an account
+withX402(fetch, { wallet, ...options });      // custom base fetch
+wrapFetchWithPayment(fetch, wallet, options); // fetch-first alias
+```
+
+Keys belong in the environment or a keystore, never in code or logs.
+
+## What it does not do
+
+- Solana, Permit2 and the `upto`/`batch-settlement` schemes are not offered
+  here (EVM `exact` with EIP-3009 only). Use `@x402/fetch` with the relevant
+  scheme if you need them.
+- x402 v1 sellers (`X-PAYMENT`) are not supported.
+- It cannot judge what a seller returns for your money. Keep caps small.
+
+## Upgrading from 1.x
+
+1.x signed with an inlined secp256k1 implementation and sent the payment in the
+v1 `X-PAYMENT` header, which official x402 v2 sellers ignore, so it could not
+pay them. 2.0 sends `PAYMENT-SIGNATURE` through the official client, ships as
+ESM only (Node 22.20+ can `require()` it), adds the default `$1` budget, and
+throws `X402Error` subclasses. `onPayment` can now veto.
+
+## Tests
+
+```bash
+npm test             # 24 tests, offline: a real x402-server seller and the official
+                     # facilitator over a simulated Base USDC ledger, real signatures
+LIVE_RPC=1 npm test  # + read every pinned USDC name/version from its chain
+```
 
 ## Examples
 
-Runnable scripts live in [`examples/`](./examples): a zero-spend 402 discovery probe and a real env-gated paid call against the live three.ws Market Data API.
+[`examples/discover.mjs`](./examples/discover.mjs) prints a live 402 challenge
+without paying. [`examples/paid-call.mjs`](./examples/paid-call.mjs) makes a real
+$0.001 payment on Base (needs a funded key).
 
 ## License
 
@@ -176,7 +178,7 @@ Coding agents and LLM tooling can read this repo directly: [AGENTS.md](./AGENTS.
 
 - Documentation site: https://nirholas.github.io/x402-fetch/
 - npm: https://www.npmjs.com/package/@three-ws/x402-fetch
-- Canonical source: https://github.com/nirholas/three.ws (this repository is a generated mirror of `packages/x402-fetch`)
+- Upstream: https://github.com/nirholas/three.ws `packages/x402-fetch` (1.x). Since 2.0.0 this repository is ahead of it; it is no longer a byte-for-byte mirror.
 - Agent-readable summary: [llms.txt](./llms.txt) and [AGENTS.md](./AGENTS.md)
 - Issues and ideas: https://github.com/nirholas/x402-fetch/issues
 <!-- /three.ws:ecosystem -->

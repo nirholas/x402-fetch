@@ -1,98 +1,85 @@
-// Wallet adapter — normalises every accepted wallet form to one internal
-// interface: `{ address: Promise<string>, signTypedData(typedData) }` where
-// signTypedData returns a 0x-prefixed 65-byte EIP-712 signature.
+// Wallet adapter: turns every accepted wallet form into the ClientEvmSigner the
+// official @x402/evm `exact` client signs with ({ address, signTypedData }).
 //
 // Accepted inputs:
-//   1. EIP-1193 provider (window.ethereum / any object with `.request`) — browser.
-//   2. A pre-built wallet object `{ address, signTypedData(typedData) }` —
-//      the three.ws agent SDK and viem LocalAccounts both satisfy this.
-//   3. A private key (0x-hex string) via `privateKeyToWallet(pk)` — Node.
+//   1. a 0x-hex private key string (Node) → viem LocalAccount
+//   2. an EIP-1193 provider (window.ethereum) → eth_signTypedData_v4
+//   3. a signer object: a viem LocalAccount, a viem WalletClient with an
+//      account, or any { address, signTypedData(typedData) }
 
-import { eip712Digest } from './crypto/eip712.js';
-import {
-	signDigest,
-	normalizePrivateKey,
-	privateKeyToAddress,
-	toChecksumAddress,
-} from './crypto/secp256k1.js';
-
-function isEip1193(w) {
-	return w && typeof w === 'object' && typeof w.request === 'function';
-}
+import { privateKeyToAccount } from 'viem/accounts';
+import { bytesToHex } from 'viem';
 
 /**
- * Build a Node signer from a raw private key. Signs EIP-712 typed data locally
- * with the inlined secp256k1 implementation — no external wallet library.
- * @param {string|Uint8Array} pk 32-byte private key (0x-hex or bytes)
- * @returns {{ address: string, signTypedData: (td: any) => Promise<string> }}
+ * Build a signer from a raw private key with viem (audited secp256k1).
+ * @param {string} pk 0x-prefixed 32-byte hex
  */
 export function privateKeyToWallet(pk) {
-	const key = normalizePrivateKey(pk);
-	const address = toChecksumAddress(privateKeyToAddress(key));
-	return {
-		address,
-		async signTypedData(typedData) {
-			return signDigest(eip712Digest(typedData), key);
-		},
-	};
+	if (pk instanceof Uint8Array) pk = bytesToHex(pk);
+	if (typeof pk !== 'string') throw new Error('x402: private key must be a 0x-hex string');
+	const hex = pk.startsWith('0x') ? pk : `0x${pk}`;
+	if (!/^0x[0-9a-fA-F]{64}$/.test(hex)) throw new Error('x402: private key must be 32 bytes of hex');
+	return privateKeyToAccount(hex);
 }
 
-// Resolve the payer address for a wallet form, prompting the EIP-1193 provider
-// for accounts when necessary.
-async function resolveAddress(wallet) {
-	if (typeof wallet === 'string') return privateKeyToWallet(wallet).address;
-	if (isEip1193(wallet)) {
-		const accounts = await wallet.request({ method: 'eth_requestAccounts' });
-		const addr = Array.isArray(accounts) ? accounts[0] : null;
-		if (!addr) throw new Error('x402: wallet returned no account');
-		return addr;
-	}
-	// Pre-built wallet object (three.ws SDK / viem LocalAccount / viem WalletClient).
-	const addr = wallet?.address || wallet?.account?.address;
-	if (!addr) throw new Error('x402: wallet object must expose an `address`');
-	return addr;
+function isEip1193(w) {
+	return !!w && typeof w === 'object' && typeof w.request === 'function';
 }
 
-const USER_REJECTED = /user rejected|user denied|reject|cancell?ed|4001/i;
+const USER_REJECTED = /user rejected|user denied|rejected the request|cancell?ed|\b4001\b/i;
+
+function eip712DomainType(domain) {
+	const fields = [];
+	if (domain.name !== undefined) fields.push({ name: 'name', type: 'string' });
+	if (domain.version !== undefined) fields.push({ name: 'version', type: 'string' });
+	if (domain.chainId !== undefined) fields.push({ name: 'chainId', type: 'uint256' });
+	if (domain.verifyingContract !== undefined) fields.push({ name: 'verifyingContract', type: 'address' });
+	if (domain.salt !== undefined) fields.push({ name: 'salt', type: 'bytes32' });
+	return fields;
+}
+
+const jsonSafe = (v) => JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : x));
 
 /**
- * Normalise any accepted wallet form into `{ getAddress(), signTypedData(td) }`.
- * @param {any} wallet
+ * Resolve a wallet into a ClientEvmSigner. Async because an EIP-1193 provider
+ * has to be asked for its account.
+ * @returns {Promise<{ address: `0x${string}`, signTypedData: (td: any) => Promise<`0x${string}`> }>}
  */
-export function adaptWallet(wallet) {
+export async function adaptWallet(wallet) {
 	if (wallet == null) throw new Error('x402: a wallet is required');
-
-	let cachedAddress = null;
-	const getAddress = async () => {
-		if (!cachedAddress) cachedAddress = await resolveAddress(wallet);
-		return cachedAddress;
+	let signer;
+	if (typeof wallet === 'string' || wallet instanceof Uint8Array) {
+		signer = privateKeyToWallet(wallet);
+	} else if (isEip1193(wallet) && typeof wallet.signTypedData !== 'function') {
+		const accounts = await wallet.request({ method: 'eth_requestAccounts' });
+		const address = Array.isArray(accounts) ? accounts[0] : null;
+		if (!address) throw new Error('x402: wallet returned no account');
+		signer = {
+			address,
+			signTypedData: (td) => wallet.request({
+				method: 'eth_signTypedData_v4',
+				params: [address, jsonSafe({ ...td, types: { EIP712Domain: eip712DomainType(td.domain), ...td.types } })],
+			}),
+		};
+	} else if (typeof wallet.signTypedData === 'function') {
+		const address = wallet.address ?? wallet.account?.address;
+		if (!address) throw new Error('x402: wallet object must expose an `address`');
+		// viem WalletClient needs the account passed explicitly; a LocalAccount ignores it.
+		signer = wallet.account && !wallet.address
+			? { address, signTypedData: (td) => wallet.signTypedData({ account: wallet.account, ...td }) }
+			: wallet;
+	} else {
+		throw new Error('x402: unsupported wallet (pass a private key, an EIP-1193 provider, or { address, signTypedData })');
+	}
+	return {
+		address: signer.address,
+		async signTypedData(td) {
+			try {
+				return await signer.signTypedData(td);
+			} catch (err) {
+				if (USER_REJECTED.test(err?.message || String(err))) throw new Error('x402: user rejected payment');
+				throw err;
+			}
+		},
 	};
-
-	const signTypedData = async (typedData) => {
-		try {
-			if (typeof wallet === 'string') {
-				return await privateKeyToWallet(wallet).signTypedData(typedData);
-			}
-			if (isEip1193(wallet)) {
-				const from = await getAddress();
-				return await wallet.request({
-					method: 'eth_signTypedData_v4',
-					params: [from, JSON.stringify(typedData)],
-				});
-			}
-			if (typeof wallet.signTypedData === 'function') {
-				// viem accounts take the typed-data object directly; the three.ws SDK
-				// wallet uses the same shape. Both resolve to a hex signature.
-				return await wallet.signTypedData(typedData);
-			}
-			throw new Error('x402: wallet does not support signTypedData');
-		} catch (err) {
-			if (USER_REJECTED.test(err?.message || String(err))) {
-				throw new Error('x402: user rejected payment');
-			}
-			throw err;
-		}
-	};
-
-	return { getAddress, signTypedData };
 }

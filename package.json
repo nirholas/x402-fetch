@@ -1,36 +1,33 @@
 {
 	"name": "@three-ws/x402-fetch",
-	"version": "1.0.4",
-	"description": "Drop-in fetch wrapper that automatically pays x402 payment challenges with USDC on Base",
+	"version": "2.0.0",
+	"description": "A guarded wallet layer over the official x402 v2 fetch client: pays x402 challenges with USDC (Base, Arbitrum, Ethereum, Optimism) within a per-call cap and a budget enforced before signing, with a payee allowlist, a receipt log, and verification of post-quantum (ML-DSA-65) signed receipts.",
 	"type": "module",
-	"main": "dist/index.cjs",
-	"module": "dist/index.esm.js",
-	"types": "src/index.d.ts",
+	"main": "./src/index.js",
+	"types": "./src/index.d.ts",
 	"exports": {
 		".": {
 			"types": "./src/index.d.ts",
-			"import": "./dist/index.esm.js",
-			"require": "./dist/index.cjs"
+			"default": "./src/index.js"
 		},
 		"./wallet": {
 			"types": "./src/wallet.d.ts",
-			"import": "./dist/wallet.esm.js",
-			"require": "./dist/wallet.cjs"
-		}
+			"default": "./src/wallet.js"
+		},
+		"./package.json": "./package.json"
 	},
 	"files": [
-		"dist",
-		"src/*.d.ts",
+		"src",
 		"README.md",
 		"LICENSE"
 	],
 	"scripts": {
-		"build": "vite build",
-		"test": "node --test tests/*.test.mjs",
-		"prepublishOnly": "npm run build && npm test"
+		"test": "node --test tests/*.test.mjs"
 	},
 	"devDependencies": {
-		"vite": "^8.4.2"
+		"@solana/kit": "^8.6.0",
+		"@x402/extensions": "2.34.0",
+		"@x402/svm": "2.34.0"
 	},
 	"keywords": [
 		"x402",
@@ -41,7 +38,10 @@
 		"eip-3009",
 		"agent",
 		"three.ws",
-		"ai-agents"
+		"ai-agents",
+		"post-quantum",
+		"ml-dsa",
+		"spend-limit"
 	],
 	"author": "nirholas <support@three.ws>",
 	"homepage": "https://nirholas.github.io/x402-fetch/",
@@ -58,5 +58,13 @@
 	"license": "Apache-2.0",
 	"engines": {
 		"node": "^22.20.0 || >=24.5.0"
+	},
+	"dependencies": {
+		"@noble/curves": "2.5.0",
+		"@noble/post-quantum": "0.8.0",
+		"@x402/core": "2.34.0",
+		"@x402/evm": "2.34.0",
+		"@x402/fetch": "2.34.0",
+		"viem": "^2.58.14"
 	}
 }

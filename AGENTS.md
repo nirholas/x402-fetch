@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## What this is
 
-`@three-ws/x402-fetch` v1.0.4. Drop-in fetch wrapper that automatically pays x402 payment challenges with USDC on Base
+`@three-ws/x402-fetch` v2.0.0. A guarded wallet layer over the official x402 v2 fetch client: pays USDC challenges within a per-call cap and a budget enforced before signing, with a payee allowlist, a receipt log, and verification of post-quantum (ML-DSA-65) signed receipts.
 
 A JavaScript library. Import it from ESM.
 
@@ -24,9 +24,7 @@ npm test
 ```
 
 Scripts:
-- `npm run build`: `vite build`
 - `npm run test`: `node --test tests/*.test.mjs`
-- `npm run prepublishOnly`: `npm run build && npm test`
 
 ## Conventions
 
@@ -37,4 +35,6 @@ Scripts:
 
 ## Source of truth
 
-This repository is a generated mirror of `packages` in https://github.com/nirholas/three.ws. Open issues here; send substantial changes as a pull request here or upstream.
+This repository started as a generated mirror of `packages/x402-fetch` in https://github.com/nirholas/three.ws. Since 2.0.0 (2026-12-18) it is ahead of that copy (official @x402 client underneath, PAYMENT-SIGNATURE, budget, PQ receipt verification). Do not re-sync three.ws 1.x over it.
+
+Payment rules: https://github.com/nirholas/agenti/blob/main/docs/x402-correctness.md §5. Never sign before every check in `refusal()` and the budget reservation have passed; never sign again after `settlement_pending`.
